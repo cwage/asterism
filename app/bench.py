@@ -71,7 +71,10 @@ def run_one(path, quick=False):
         "attempts": [
             {"fov_bounds": a.get("fov_bounds"), "seconds": a.get("seconds"),
              "success": a.get("success"), "timed_out": a.get("timed_out"),
-             "low_confidence": a.get("low_confidence"), "match": a.get("match")}
+             "low_confidence": a.get("low_confidence"), "match": a.get("match"),
+             # Which pass ended the tier (sky, capped, unbounded): how
+             # many solves the sky mask is responsible for.
+             "pass": a.get("pass")}
             for a in result.get("attempts", [])
         ],
     }

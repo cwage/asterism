@@ -2,6 +2,7 @@
 project the bright-star catalog through the resulting WCS."""
 
 import csv
+import json
 import math
 import os
 import re
@@ -9,6 +10,8 @@ import subprocess
 import time
 
 import numpy as np
+
+from . import skymask
 
 INDEX_DIR = os.environ.get("ASTROMETRY_INDEX_DIR", "./indexes")
 CATALOG_DIR = os.environ.get("CATALOG_DIR", "./catalogs")
@@ -31,6 +34,8 @@ CPU_LIMIT = int(os.environ.get("SOLVE_CPULIMIT", "60"))
 # No single depth serves both, so the capped pass runs as a cheap prefix:
 # noisy frames solve there in seconds, and everything else falls through to
 # exactly the search that shipped before, with its full CPU_LIMIT intact.
+# The capped pass is itself two searches since 2026-12-31, sky first: see
+# SKY_MIN_SOURCES below.
 SOURCE_DEPTH = int(os.environ.get("SOLVE_SOURCE_DEPTH", "50"))
 CAPPED_PASS_CPULIMIT = int(os.environ.get("SOLVE_CAPPED_CPULIMIT", "15"))
 
@@ -46,6 +51,38 @@ CAPPED_PASS_CPULIMIT = int(os.environ.get("SOLVE_CAPPED_CPULIMIT", "15"))
 # tier with the full budget, so nothing is lost, only deferred behind an
 # explicit click.
 QUICK_UNBOUNDED_CPULIMIT = int(os.environ.get("SOLVE_QUICK_CPULIMIT", "30"))
+
+# The capped pass looks at the sky first (see skymask). "The brightest 50
+# sources" is a list of stars only when the frame is all sky; with a lit
+# tree in it the list is leaves, and the unbounded pass behind it then
+# drowns in the same leaves. Measured 2026-12-31:
+#
+#   - The six production failures of the preceding five days, re-run from
+#     their stored files through the quick pass with the EXIF their rows
+#     recorded: three solve in the sky pass, in 7-11s of wall clock
+#     including the extraction, after 50-480s of timeouts each in
+#     production. A fourth solves in the sky pass in 0.9s once deep mode
+#     reaches the 30-90 tier; its EXIF scale is wrong (a resized file), so
+#     the quick pass never looks there.
+#   - The capped pass alone over 34 photos (those six and 28 corpus frames,
+#     EXIF ignored): the plain list solves 16, the sky list 23, and every
+#     frame the plain list solves the sky list solves too. Where both
+#     solve, the pointings agree to 0.7 degrees.
+#   - `bench --quick` on 40 corpus photos, ten from each high-res
+#     directory: 22 solved before, 24 after, none lost; 1334s before, 1298s
+#     after. The 22 that solve either way cost the same (325s, 328s). The
+#     16 that fail either way cost 2% more (904s, 922s): a second capped
+#     search on each tier, less the extractions no longer repeated.
+#
+# It runs in front of the plain capped pass, not instead of it. An earlier
+# form of the mask lost two frames the plain list solves in under a second,
+# and outside the first tier the quick pass has no unbounded search to
+# catch a miss; the plain pass is what makes a wrong mask cost seconds
+# and not a solve. A sky list with fewer sources than SKY_MIN_SOURCES is
+# not searched at all: too little sky survived to form quads from. That
+# number is a judgement, not a measurement; no photo in either sample
+# landed near it (the sparsest sky list that solved had 71 sources).
+SKY_MIN_SOURCES = int(os.environ.get("SOLVE_SKY_MIN_SOURCES", "20"))
 
 # Confidence floor for accepting a solve (#71). solve-field's exit code is not
 # enough: when the CPU limit cuts a search short it can still write out the best
@@ -147,26 +184,137 @@ def _clear_artifacts(out_dir):
 
 
 def solve(image_path, out_dir, fov_bounds, unbounded_cpulimit=None):
-    """Run one tier: the capped pass, then the unbounded pass if it misses.
+    """Run one tier: the capped passes, then the unbounded pass if they miss.
     Returns dict with success, seconds, wcs_path, log tail.
 
+    The capped passes search the brightest SOURCE_DEPTH sources twice over:
+    those on sky, then those anywhere, each from the one extraction
+    `_source_lists` keeps in `out_dir`. With no usable source list the
+    capped pass runs from the image, as it did before there was a mask.
+
     `unbounded_cpulimit` trims or skips the unbounded pass: None means the
-    full CPU_LIMIT, 0 means capped pass only (the quick pass's ceiling on
+    full CPU_LIMIT, 0 means capped passes only (the quick pass's ceiling on
     less-likely tiers).
 
     A solve-field exit code of 0 is necessary but not sufficient: the match has
     to clear MIN_LOGODDS/MIN_MATCHES as well (#71)."""
-    first = _solve_once(image_path, out_dir, fov_bounds,
-                        objs=SOURCE_DEPTH, cpulimit=CAPPED_PASS_CPULIMIT)
+    lists, spent = _source_lists(image_path, out_dir)
+    first = None
+    for name, path in (lists or {}).get("passes", []):
+        first = _solve_once(path, out_dir, fov_bounds, objs=SOURCE_DEPTH,
+                            cpulimit=CAPPED_PASS_CPULIMIT,
+                            size=(lists["width"], lists["height"]))
+        spent += first["seconds"]
+        first["pass"] = name
+        if first["success"]:
+            break
+    if first is None:
+        first = _solve_once(image_path, out_dir, fov_bounds,
+                            objs=SOURCE_DEPTH, cpulimit=CAPPED_PASS_CPULIMIT)
+        spent += first["seconds"]
+        first["pass"] = "capped"
+    first["seconds"] = round(spent, 2)
     if first["success"] or unbounded_cpulimit == 0:
         return first
     second = _solve_once(image_path, out_dir, fov_bounds, objs=None,
                          cpulimit=unbounded_cpulimit or CPU_LIMIT)
-    second["seconds"] = round(first["seconds"] + second["seconds"], 2)
+    second["seconds"] = round(spent + second["seconds"], 2)
+    second["pass"] = "unbounded"
     return second
 
 
-def _solve_once(image_path, out_dir, fov_bounds, objs, cpulimit):
+SOURCES_META = "sources.json"
+
+
+def _source_lists(image_path, out_dir):
+    """The source lists the capped passes search, extracted once per job.
+
+    Returns (lists, seconds): `lists` is {"width", "height", "passes":
+    [(name, xyls path), ...]} or None when there is nothing to search from,
+    and `seconds` is what the extraction cost this call, zero when the
+    lists were already in `out_dir`. solve_tiered runs every tier, and
+    deep mode after quick, in one directory, so the extraction that used
+    to precede every capped pass now happens once.
+
+    Best-effort like match_stats: any failure here means the capped pass
+    runs from the image as it always did, never that the solve is lost."""
+    meta_path = os.path.join(out_dir, SOURCES_META)
+    try:
+        with open(meta_path) as fh:
+            meta = json.load(fh)
+        if meta.get("image") == image_path:
+            return (meta if meta.get("passes") else None), 0.0
+    except (OSError, ValueError):
+        pass
+    t0 = time.monotonic()
+    try:
+        meta = _extract_sources(image_path, out_dir)
+    except Exception:
+        meta = None
+    meta = dict(meta or {"passes": []}, image=image_path)
+    try:
+        with open(meta_path, "w") as fh:
+            json.dump(meta, fh)
+    except OSError:
+        pass
+    return (meta if meta["passes"] else None), time.monotonic() - t0
+
+
+def _extract_sources(image_path, out_dir):
+    """Run solve-field's own extraction and write the lists to search.
+
+    The plain list is solve-field's, in solve-field's order, so the capped
+    pass over it is the search that shipped before. The sky list is the
+    same rows with the foreground ones dropped; it is only worth a pass of
+    its own when it has enough sources and leads with different ones."""
+    from astropy.io import fits
+
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = ["solve-field", "--just-augment", "--dir", out_dir,
+           "--out", "sources", "--overwrite", "--no-plots",
+           "--downsample", "2", image_path]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    axy = os.path.join(out_dir, "sources.axy")
+    if proc.returncode != 0 or not os.path.exists(axy):
+        return None
+    with fits.open(axy) as hdul:
+        width = int(hdul[0].header["IMAGEW"])
+        height = int(hdul[0].header["IMAGEH"])
+        names = hdul[1].columns.names
+        rows = np.array([[float(r[c]) for c in names] for r in hdul[1].data],
+                        dtype=np.float32).reshape(-1, len(names))
+    if not len(rows):
+        return None
+
+    def write(name, subset):
+        path = os.path.join(out_dir, name)
+        cols = [fits.Column(name=c, format="E", array=subset[:, i])
+                for i, c in enumerate(names)]
+        fits.HDUList([fits.PrimaryHDU(),
+                      fits.BinTableHDU.from_columns(cols)]).writeto(
+                          path, overwrite=True)
+        return path
+
+    passes = []
+    mask = skymask.sky_mask(image_path)
+    n_sky = None
+    if mask is not None:
+        keep = skymask.in_sky(mask, rows[:, names.index("X")],
+                              rows[:, names.index("Y")])
+        n_sky = int(keep.sum())
+        sky = rows[keep]
+        differs = not np.array_equal(sky[:SOURCE_DEPTH], rows[:SOURCE_DEPTH])
+        if n_sky >= SKY_MIN_SOURCES and differs:
+            passes.append(("sky", write("sources-sky.xyls", sky)))
+    passes.append(("capped", write("sources-all.xyls", rows)))
+    return {"width": width, "height": height, "passes": passes,
+            "sources": len(rows), "sky_sources": n_sky}
+
+
+def _solve_once(image_path, out_dir, fov_bounds, objs, cpulimit, size=None):
+    """One solve-field run. `image_path` is the photo, or, when `size` gives
+    the (width, height) of the frame it came from, a source list already
+    extracted from it."""
     os.makedirs(out_dir, exist_ok=True)
     _clear_artifacts(out_dir)
     cfg = _write_cfg(out_dir)
@@ -178,7 +326,12 @@ def _solve_once(image_path, out_dir, fov_bounds, objs, cpulimit):
         "--out", "solve",
         "--overwrite",
         "--no-plots",
-        "--downsample", "2",
+    ]
+    if size:
+        cmd += ["--width", str(size[0]), "--height", str(size[1])]
+    else:
+        cmd += ["--downsample", "2"]
+    cmd += [
         "--cpulimit", str(cpulimit),
         "--scale-units", "degwidth",
         "--scale-low", f"{low:.2f}",
@@ -327,6 +480,10 @@ def solve_tiered(image_path, out_dir, exif_info, tiers=None, quick=False):
         if result.get("match"):
             attempt["match"] = result["match"]
             attempt["low_confidence"] = result["low_confidence"]
+        # Which pass ended the tier: "sky", "capped" or "unbounded". On a
+        # success it says whether the sky mask is what found it.
+        if result.get("pass"):
+            attempt["pass"] = result["pass"]
         attempts.append(attempt)
         if result["success"]:
             break
