@@ -19,7 +19,13 @@ Final home: `asterism.quietlife.net`.
   scale tiers EXIF points at — the client can then POST `/jobs/{id}/deepen`
   to opt into the rest. With no focal length to point anywhere, the quick
   pass runs the whole fallback plan on a capped budget instead (#160):
-  a screenshot or an astro camera's output has no hint to be bounded by. A solve is only accepted if its match
+  a screenshot or an astro camera's output has no hint to be bounded by.
+  The solver is shown the sky first: a lit tree or a porch is brighter
+  than any star and made of small bright details, so it fills the top of
+  the source list the search starts from. A coarse mask (`app/skymask.py`)
+  marks the textured parts of the frame, and each tier searches the
+  brightest sources on sky before the brightest sources anywhere. Sources
+  are extracted once per job instead of once per attempt. A solve is only accepted if its match
   clears a confidence floor (#71): solve-field exits 0 and writes a WCS even
   for matches built from a handful of stars, which point somewhere confidently
   wrong, so `SOLVE_MIN_LOGODDS`/`SOLVE_MIN_MATCHES` are checked against
@@ -455,7 +461,8 @@ Loosening is exact; tightening is a lower bound, because a tier the run
 stopped at would have kept going under a stricter gate. The same report runs
 over production rows with `--history 30`.
 
-The tier bounds in `FALLBACK_TIERS`, `SOLVE_CPULIMIT` and `SOURCE_DEPTH`
+The tier bounds in `FALLBACK_TIERS`, `SOLVE_CPULIMIT`, `SOURCE_DEPTH`,
+`SKY_MIN_SOURCES` and the sky mask's constants (`app/skymask.py`)
 change what the solver does, so a sweep cannot answer them. Save a run on
 each side and compare:
 

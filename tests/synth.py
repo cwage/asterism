@@ -140,6 +140,32 @@ def stamp_blobs(arr, blobs):
         arr += amp * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2))
 
 
+def stamp_clutter(arr, boxes, seed=5, cell=3, lit=0.35):
+    """Overwrite (x0, y0, x1, y1) boxes with lit-foliage texture, in place.
+
+    Leaf-sized cells, a `lit` fraction of them bright and the rest as dark
+    as the sky behind them: leaves under a floodlight, with the night
+    showing through the gaps. It gives the source extractor hundreds of
+    detections that are not stars, and the sky mask something to reject.
+
+    It does not reproduce the failure the mask exists for, and three
+    attempts at making it do so (plain texture, saturated glints, this)
+    all still solved from the unfiltered list: a synthetic star brighter
+    than magnitude 3 clips to white, so the dozen of those in the field
+    outrank any clutter, where a real photo's stars do not. That failure
+    is shown on real photos, which cannot be committed here: the corpus is
+    CC BY-NC-ND and an upload is somebody's photo.
+    """
+    rng = np.random.default_rng(seed)
+    for x0, y0, x1, y1 in boxes:
+        h, w = y1 - y0, x1 - x0
+        shape = (h // cell + 1, w // cell + 1)
+        cells = np.where(rng.random(shape) < lit,
+                         rng.uniform(120.0, 255.0, shape),
+                         rng.uniform(5.0, 14.0, shape))
+        arr[y0:y1, x0:x1] = np.kron(cells, np.ones((cell, cell)))[:h, :w]
+
+
 def stamp_trail(arr, points, amp=200.0, sigma=1.3, step=0.5):
     """Draw a continuous streak through consecutive (x, y) points, in place.
 
@@ -161,11 +187,12 @@ def stamp_trail(arr, points, amp=200.0, sigma=1.3, step=0.5):
 
 
 def render_points(path, points, width=1200, height=900, amp=180.0, seed=11,
-                  amps=None, blobs=None, sigma=1.3):
+                  amps=None, blobs=None, sigma=1.3, clutter=None):
     """Render Gaussian stars at explicit pixel positions over a flat noisy
     background — ground truth for verification tests, no WCS involved.
     `amps` overrides the uniform amplitude per point; `blobs` adds diffuse
-    [(x, y, amp, sigma)] Gaussians (synthetic nebulae/galaxies)."""
+    [(x, y, amp, sigma)] Gaussians (synthetic nebulae/galaxies); `clutter`
+    is boxes of foreground texture (see stamp_clutter)."""
     rng = np.random.default_rng(seed)
     arr = np.full((height, width), 10.0)
     arr += rng.normal(0.0, 2.0, arr.shape)
@@ -176,13 +203,15 @@ def render_points(path, points, width=1200, height=900, amp=180.0, seed=11,
     stamp_stars(arr, [(x, y, a) for (x, y), a in zip(points, amps)], sigma=sigma)
     if blobs:
         stamp_blobs(arr, blobs)
+    if clutter:
+        stamp_clutter(arr, clutter)
     img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).convert("RGB")
     img.save(path, quality=92)
 
 
 def render_starfield(path, ra=95.0, dec=-10.0, fov_deg=50.0, width=1600,
                      height=1200, max_mag=5.5, seed=42, f35mm=39,
-                     trails=None, exif=None):
+                     trails=None, exif=None, clutter=None):
     """Render a star field and save it as JPEG with a matching EXIF focal
     length. Returns the WCS used, i.e. the ground truth.
 
@@ -190,7 +219,8 @@ def render_starfield(path, ra=95.0, dec=-10.0, fov_deg=50.0, width=1600,
     projected through the same WCS and drawn as streaks — a satellite
     crossing the frame during the exposure (#11). `exif` overrides the
     default focal-length-only block when a test needs GPS, a timestamp or
-    an exposure time in the file.
+    an exposure time in the file. `clutter` is boxes of foreground texture
+    painted over the stars (see stamp_clutter): trees around a sky gap.
     """
     wcs = make_wcs(ra, dec, fov_deg, width, height)
     stars = load_stars(max_mag)
@@ -214,6 +244,9 @@ def render_starfield(path, ra=95.0, dec=-10.0, fov_deg=50.0, width=1600,
     for trail in (trails or []):
         tx, ty = wcs.all_world2pix([p[0] for p in trail], [p[1] for p in trail], 0)
         stamp_trail(arr, list(zip(tx, ty)))
+
+    if clutter:
+        stamp_clutter(arr, clutter)
 
     img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).convert("RGB")
     img.save(path, quality=92,

@@ -62,6 +62,48 @@ def test_synthetic_field_solves_with_exif_hint(starfield, tmp_path):
     assert stats["nmatch"] > 2 * solver.DEFAULT_MIN_MATCHES, stats
 
 
+def test_sky_gap_between_trees_solves_in_the_sky_pass(tmp_path):
+    """The sky-first pass end to end: a source list filtered here, handed
+    to the real solve-field, has to come back as a WCS in the photo's own
+    pixels. The field is the usual one with foliage texture over the left
+    third and the bottom quarter.
+
+    This fixture does not fail without the mask (see synth.stamp_clutter),
+    so it guards the path, not the rescue. The rescue is measured on real
+    photos: `app.bench --compare`, and the note at solver.SKY_MIN_SOURCES."""
+    path = tmp_path / "trees.jpg"
+    width, height = 1600, 1200
+    synth.render_starfield(
+        str(path), **TRUTH, width=width, height=height,
+        clutter=[(0, 0, 520, height), (520, 900, width, height)])
+    info = exif.read_exif(path)
+
+    out = tmp_path / "out"
+    result = solver.solve_tiered(str(path), str(out), info)
+    assert result["success"], result["log_tail"]
+    assert len(result["attempts"]) == 1
+    assert result["attempts"][0]["pass"] == "sky"
+
+    # Nothing from inside the trees was in the list that solved it.
+    with fits.open(out / "sources-sky.xyls") as hdul:
+        xs, ys = hdul[1].data["X"], hdul[1].data["Y"]
+    assert len(xs) >= solver.SKY_MIN_SOURCES
+    assert ((xs > 520) & (ys < 900)).all()
+
+    with fits.open(result["wcs_path"]) as hdul:
+        wcs = WCS(hdul[0].header)
+    ra, dec = wcs.all_pix2world(width / 2, height / 2, 0)
+    assert _angular_sep(float(ra), float(dec), TRUTH["ra"], TRUTH["dec"]) < 1.5
+
+
+def test_an_all_sky_field_never_runs_a_sky_pass(starfield, tmp_path):
+    # Nothing to mask: the capped pass is the one that shipped before.
+    info = exif.read_exif(starfield)
+    result = solver.solve_tiered(str(starfield), str(tmp_path), info)
+    assert result["success"], result["log_tail"]
+    assert result["attempts"][0]["pass"] == "capped"
+
+
 # Phone telephoto: a 10x periscope (~240mm equivalent) is ~8.6 deg wide, a
 # 5x (~120mm) ~17. Nothing was built for these — they solve because the
 # shipped indexes reach narrower than the fallback tiers ever ask. These

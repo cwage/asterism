@@ -133,6 +133,8 @@ def test_rejected_tier_does_not_leak_into_the_next(monkeypatch, tmp_path):
         return proc
 
     monkeypatch.setattr(solver.subprocess, "run", fake)
+    # No source lists: the capped pass runs from the image, one call.
+    monkeypatch.setattr(solver, "_source_lists", lambda *a: (None, 0.0))
     result = solver.solve_tiered("x.jpg", out, {"focal_35mm": None})
 
     # Two solve-field passes per tier: capped, then unbounded.
@@ -162,6 +164,9 @@ def test_quick_budget_trims_and_marks_attempts(monkeypatch, tmp_path):
         return proc
 
     monkeypatch.setattr(solver.subprocess, "run", fake)
+    # No source lists: the capped pass runs from the image, one call. The
+    # sky-first passes have their own tests (test_sky_pass.py).
+    monkeypatch.setattr(solver, "_source_lists", lambda *a: (None, 0.0))
     result = solver.solve_tiered("x.jpg", out, {"focal_35mm": None},
                                  tiers=[(30.0, 90.0), (8.0, 35.0)], quick=True)
 
