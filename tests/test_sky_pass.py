@@ -183,8 +183,109 @@ def test_sky_pass_runs_first_and_ends_the_tier_when_it_solves(trees, monkeypatch
     # A source list carries no image for solve-field to measure or shrink.
     assert (flag(cmd, "--width"), flag(cmd, "--height")) == (str(W), str(H))
     assert "--downsample" not in cmd
-    assert flag(cmd, "--objs") == str(solver.SOURCE_DEPTH)
     assert flag(cmd, "--cpulimit") == str(solver.CAPPED_PASS_CPULIMIT)
+
+
+@pytest.mark.parametrize("depth,objs", [(100, "100"), (0, None)],
+                         ids=["deeper", "whole-list"])
+def test_a_missed_sky_pass_is_followed_by_a_deeper_one(trees, monkeypatch, depth, objs):
+    """The cap of 50 keeps junk out of the search, and the mask has
+    already taken the junk out of the sky list. A wide field between trees
+    (2026-12-31) had 50 real stars at the top of its sky list and did not
+    solve from them; the same list solved in two seconds at 100. The
+    plain list keeps its cap: nothing has cleaned that one."""
+    image, out, rows, *_ = trees
+    monkeypatch.setattr(solver, "SKY_SOURCE_DEPTH", depth)
+    run = Runner(out, rows)
+    monkeypatch.setattr(solver.subprocess, "run", run)
+    result = solver.solve(image, out, (30.0, 90.0))
+
+    sky, deep, plain, unbounded = run.solves_run
+    assert sky[-1].endswith("sources-sky.xyls")
+    assert flag(sky, "--objs") == str(solver.SOURCE_DEPTH)
+    assert deep[-1].endswith("sources-sky.xyls")
+    assert flag(deep, "--objs") == objs
+    assert flag(deep, "--cpulimit") == str(solver.CAPPED_PASS_CPULIMIT)
+    assert plain[-1].endswith("sources-all.xyls")
+    assert flag(plain, "--objs") == str(solver.SOURCE_DEPTH)
+    assert unbounded[-1] == image
+    assert result["pass"] == "unbounded"
+
+
+def test_a_sky_pass_that_solves_is_never_followed_by_the_deeper_one(trees, monkeypatch):
+    """On a frame with few stars the deep end of the list is noise, and a
+    solve from it can be accepted with a fit tens of pixels out. So a
+    frame that solves at the cap keeps exactly the solution it had."""
+    image, out, rows, *_ = trees
+    run = Runner(out, rows, solves={"sources-sky.xyls"})
+    monkeypatch.setattr(solver.subprocess, "run", run)
+    result = solver.solve(image, out, (30.0, 90.0))
+    assert result["pass"] == "sky"
+    assert len(run.solves_run) == 1
+    assert flag(run.solves_run[0], "--objs") == str(solver.SOURCE_DEPTH)
+
+
+def test_the_deeper_sky_pass_is_named_when_it_wins(trees, monkeypatch):
+    image, out, rows, *_ = trees
+
+    class DeepOnly(Runner):
+        def __call__(self, cmd, **kwargs):
+            deep = flag(cmd, "--objs") == str(solver.SKY_SOURCE_DEPTH)
+            self.solves = {"sources-sky.xyls"} if deep else set()
+            return super().__call__(cmd, **kwargs)
+
+    run = DeepOnly(out, rows)
+    monkeypatch.setattr(solver.subprocess, "run", run)
+    result = solver.solve_tiered(image, out, {"focal_35mm": None})
+    assert result["success"] is True
+    assert result["attempts"][0]["pass"] == "sky-deep"
+    assert len(run.solves_run) == 2
+
+
+def test_a_tier_without_the_budget_gets_no_deeper_sky_pass(trees, monkeypatch):
+    """A deeper list does not exhaust, it runs to the limit. The quick
+    pass spends that only where it spends its unbounded pass: the first
+    tier."""
+    image, out, rows, *_ = trees
+    run = Runner(out, rows)
+    monkeypatch.setattr(solver.subprocess, "run", run)
+    solver.solve_tiered(image, out, {"focal_35mm": None},
+                        tiers=[(30.0, 90.0), (8.0, 35.0)], quick=True)
+    inputs = [(os.path.basename(c[-1]), flag(c, "--objs")) for c in run.solves_run]
+    cap, deep = str(solver.SOURCE_DEPTH), str(solver.SKY_SOURCE_DEPTH)
+    assert inputs == [
+        ("sources-sky.xyls", cap), ("sources-sky.xyls", deep),
+        ("sources-all.xyls", cap), ("trees.jpg", None),
+        ("sources-sky.xyls", cap), ("sources-all.xyls", cap),
+    ]
+
+
+def test_a_sky_list_no_longer_than_the_cap_gets_no_deeper_pass(trees, monkeypatch):
+    # Reading 100 deep into a list of 40 is the same search again.
+    image, out, rows, stars, leaves = trees
+    rows = rows[:80] + rows[80:120]  # all the leaves, 40 of the stars
+    monkeypatch.setattr(solver.subprocess, "run", Runner(out, rows))
+    lists, _ = solver._source_lists(image, out)
+    assert lists["sky_sources"] == 40
+    assert [p[0] for p in solver._capped_plan(lists, True)] == ["sky", "capped"]
+
+
+def test_a_mask_that_changes_nothing_the_sky_pass_reads_is_no_sky_pass(trees, monkeypatch):
+    """Here the stars outrank the leaves, so the first 60 sources are the
+    same with or without the mask. A sky pass that reads 50 would repeat
+    the plain one; one that reads the whole list would not."""
+    image, out, rows, stars, leaves = trees
+    rows = [(x, y, 250.0 - i, 10.0) for i, (x, y) in enumerate(stars)] + \
+           [(x, y, 120.0 - i, 90.0) for i, (x, y) in enumerate(leaves)]
+    monkeypatch.setattr(solver.subprocess, "run", Runner(out, rows))
+
+    monkeypatch.setattr(solver, "SKY_SOURCE_DEPTH", 50)
+    lists = solver._extract_sources(image, out)
+    assert [name for name, _ in lists["passes"]] == ["capped"]
+
+    monkeypatch.setattr(solver, "SKY_SOURCE_DEPTH", 0)
+    lists = solver._extract_sources(image, out)
+    assert [name for name, _ in lists["passes"]] == ["sky", "capped"]
 
 
 def test_plain_list_and_unbounded_pass_still_run_behind_the_sky_pass(trees, monkeypatch):
@@ -199,7 +300,8 @@ def test_plain_list_and_unbounded_pass_still_run_behind_the_sky_pass(trees, monk
     assert result["success"] is False
     assert result["pass"] == "unbounded"
     inputs = [os.path.basename(c[-1]) for c in run.solves_run]
-    assert inputs == ["sources-sky.xyls", "sources-all.xyls", "trees.jpg"]
+    assert inputs == ["sources-sky.xyls", "sources-sky.xyls",
+                      "sources-all.xyls", "trees.jpg"]
     unbounded = run.solves_run[-1]
     assert flag(unbounded, "--objs") is None
     assert flag(unbounded, "--downsample") == "2"
