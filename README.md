@@ -24,8 +24,9 @@ Final home: `asterism.quietlife.net`.
   than any star and made of small bright details, so it fills the top of
   the source list the search starts from. A coarse mask (`app/skymask.py`)
   marks the textured parts of the frame, and each tier searches the
-  brightest sources on sky before the brightest sources anywhere, reading
-  further down the sky list because it has less junk in it. Sources
+  brightest sources on sky before the brightest sources anywhere. When
+  that misses, a tier with the budget for it reads further down the sky
+  list, which has less junk in it than the frame as a whole. Sources
   are extracted once per job instead of once per attempt. A solve is only accepted if its match
   clears a confidence floor (#71): solve-field exits 0 and writes a WCS even
   for matches built from a handful of stars, which point somewhere confidently
