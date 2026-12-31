@@ -27,8 +27,9 @@
 
 ## Thresholds are measured, not guessed (#99)
 - Any change to `MIN_LOGODDS`, `MIN_MATCHES`, `PRECHECK_MIN_STARS`,
-  `FALLBACK_TIERS`, `SOLVE_CPULIMIT`, `SOURCE_DEPTH`, `SKY_MIN_SOURCES` or
-  the sky mask's constants (`app/skymask.py`) reports what it does
+  `FALLBACK_TIERS`, `SOLVE_CPULIMIT`, `SOURCE_DEPTH`, `SKY_SOURCE_DEPTH`,
+  `SKY_MIN_SOURCES` or the sky mask's constants (`app/skymask.py`)
+  reports what it does
   to corpus pass rate — not what it does to the one photo that prompted it.
   `MIN_LOGODDS`/`MIN_MATCHES` were set from six photos and were wrong within
   a day (#86).

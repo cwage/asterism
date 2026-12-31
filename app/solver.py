@@ -84,6 +84,50 @@ QUICK_UNBOUNDED_CPULIMIT = int(os.environ.get("SOLVE_QUICK_CPULIMIT", "30"))
 # landed near it (the sparsest sky list that solved had 71 sources).
 SKY_MIN_SOURCES = int(os.environ.get("SOLVE_SKY_MIN_SOURCES", "20"))
 
+# How far down the sky list a second sky pass reads when the first, at
+# SOURCE_DEPTH, misses; 0 means all of it. The cap of 50 keeps junk out
+# of the search, and the mask has already taken most of the junk out of
+# this list. The first day of the sky pass (2026-12-31) produced the case:
+# a wide field between trees whose sky list led with 50 real stars,
+# sixteen of them in the Pleiades and the Hyades, and did not solve from
+# them. It solved in two seconds at 100. Star-rich fields missing at 50 is
+# the second measurement at the top of this file; the unbounded pass used
+# to cover for it, but that one reads the unmasked image and drowns in the
+# trees.
+#
+# Measured that day on a sky pass alone, under its 15s limit, over the 32
+# photos of 35 that get one (the 34 of the note above and the new one):
+#
+#     depth 50     21 solved     259s
+#     depth 100    24 solved     324s    none of the 21 lost
+#     depth 200    23 solved     346s    none of the 21 lost
+#     whole list   21 solved     414s    one of the 21 lost
+#
+# Past 100 the limit runs out before the search does, which is how 200
+# loses a photo that 100 solves.
+#
+# It is a second pass and not a deeper first one because of what a deep
+# list does to a frame with few stars in it. On the satellite-streak
+# fixture, whose sky has nothing fainter than magnitude 5.5, places 51 to
+# 100 of the sky list are noise peaks; the depth-100 solve is accepted
+# (log-odds 177) with a fit that is 12px out at the median and 92px at
+# worst, where depth 50 is within 2px. Render that frame to magnitude 6.5
+# and depth 100 is within 1.3px. A short handheld exposure is the
+# star-poor case, and it is most of what gets uploaded. So anything that
+# solves at 50 keeps the solution it had.
+#
+# The cost is on failures: a deeper list does not exhaust, it runs to the
+# limit, about 16s a tier. Hence the rationing in `_capped_plan`: only on
+# tiers that also get an unbounded pass, which in the quick pass is the
+# first. All three photos the deeper pass gained were on their first tier.
+#
+# `bench --quick` on the 40 corpus photos of the note above, which have
+# their EXIF: 24 solved before and after, no photo changed verdict; 1298s
+# before, 1328s after. The 24 that solve cost less (376s, 286s): seven of
+# them now land in the deeper sky pass where they used to wait for the
+# unbounded one. The 16 that fail cost 13% more (922s, 1042s).
+SKY_SOURCE_DEPTH = int(os.environ.get("SOLVE_SKY_SOURCE_DEPTH", "100"))
+
 # Confidence floor for accepting a solve (#71). solve-field's exit code is not
 # enough: when the CPU limit cuts a search short it can still write out the best
 # hypothesis it had, and "best" can be a three-star triangle with two matching
@@ -187,10 +231,12 @@ def solve(image_path, out_dir, fov_bounds, unbounded_cpulimit=None):
     """Run one tier: the capped passes, then the unbounded pass if they miss.
     Returns dict with success, seconds, wcs_path, log tail.
 
-    The capped passes search the brightest SOURCE_DEPTH sources twice over:
-    those on sky, then those anywhere, each from the one extraction
-    `_source_lists` keeps in `out_dir`. With no usable source list the
-    capped pass runs from the image, as it did before there was a mask.
+    The capped passes search the brightest SOURCE_DEPTH sources twice
+    over: those on sky, then those anywhere, each from the one extraction
+    `_source_lists` keeps in `out_dir`. Between the two, a tier with the
+    budget for it reads the sky list deeper (`_capped_plan`). With no
+    usable source list the capped pass runs from the image, as it did
+    before there was a mask.
 
     `unbounded_cpulimit` trims or skips the unbounded pass: None means the
     full CPU_LIMIT, 0 means capped passes only (the quick pass's ceiling on
@@ -200,8 +246,8 @@ def solve(image_path, out_dir, fov_bounds, unbounded_cpulimit=None):
     to clear MIN_LOGODDS/MIN_MATCHES as well (#71)."""
     lists, spent = _source_lists(image_path, out_dir)
     first = None
-    for name, path in (lists or {}).get("passes", []):
-        first = _solve_once(path, out_dir, fov_bounds, objs=SOURCE_DEPTH,
+    for name, path, depth in _capped_plan(lists, unbounded_cpulimit != 0):
+        first = _solve_once(path, out_dir, fov_bounds, objs=depth,
                             cpulimit=CAPPED_PASS_CPULIMIT,
                             size=(lists["width"], lists["height"]))
         spent += first["seconds"]
@@ -221,6 +267,22 @@ def solve(image_path, out_dir, fov_bounds, unbounded_cpulimit=None):
     second["seconds"] = round(spent + second["seconds"], 2)
     second["pass"] = "unbounded"
     return second
+
+
+def _capped_plan(lists, thorough):
+    """The capped searches for one tier, in order: (name, list, depth).
+
+    The sky list at SOURCE_DEPTH, then deeper ("sky-deep") if this tier
+    has the budget for it, then the plain list. `thorough` is whether the
+    tier gets an unbounded pass at all: the deeper sky search is rationed
+    the same way, for the same reason."""
+    plan = []
+    for name, path in (lists or {}).get("passes", []):
+        plan.append((name, path, SOURCE_DEPTH))
+        if (name == "sky" and thorough and SKY_SOURCE_DEPTH != SOURCE_DEPTH
+                and (lists.get("sky_sources") or 0) > SOURCE_DEPTH):
+            plan.append(("sky-deep", path, SKY_SOURCE_DEPTH))
+    return plan
 
 
 SOURCES_META = "sources.json"
@@ -303,7 +365,10 @@ def _extract_sources(image_path, out_dir):
                               rows[:, names.index("Y")])
         n_sky = int(keep.sum())
         sky = rows[keep]
-        differs = not np.array_equal(sky[:SOURCE_DEPTH], rows[:SOURCE_DEPTH])
+        # Over as much of the list as a sky pass will read: a mask that
+        # only removed sources below that is not a different search.
+        depth = max(SOURCE_DEPTH, SKY_SOURCE_DEPTH) if SKY_SOURCE_DEPTH else len(rows)
+        differs = not np.array_equal(sky[:depth], rows[:depth])
         if n_sky >= SKY_MIN_SOURCES and differs:
             passes.append(("sky", write("sources-sky.xyls", sky)))
     passes.append(("capped", write("sources-all.xyls", rows)))
